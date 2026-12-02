@@ -1,0 +1,68 @@
+# 遠端簽章：本機只做未簽章打包，私鑰只存在公開 releases repo 的 Actions secret。
+# 放在公開 repo 是刻意的：公開 repo 的 runner 分鐘免費，且私鑰永不出現於本機工作區。
+# 由 tools/release-local.ps1 以 workflow_dispatch 觸發（-f tag=vX.Y.Z），也可手動跑。
+name: sign-updater
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (vX.Y.Z)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download unsigned installer
+        run: |
+          mkdir -p work
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*_x64-setup.exe' --dir work
+          ls -l work
+
+      # --app-version 讓簽章綁定版號（trusted comment 內），客戶端的 requireSignedVersion 才接受
+      - name: Sign installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx --yes @tauri-apps/cli@2.12.5 signer sign --app-version "${TAG#v}" work/*_x64-setup.exe
+
+      - name: Assemble updater manifests
+        run: |
+          version="${TAG#v}"
+          setup=$(cd work && ls *_x64-setup.exe)
+          python3 - "$version" "$setup" <<'PY'
+          import datetime, json, os, pathlib, subprocess
+
+          version, setup = sys.argv[1], sys.argv[2]
+          signature = pathlib.Path(f"work/{setup}.sig").read_text(encoding="utf-8").strip()
+          notes = subprocess.run(
+              ["gh", "release", "view", os.environ["TAG"], "--repo", os.environ["GITHUB_REPOSITORY"],
+               "--json", "body", "-q", ".body"],
+              capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout
+          base = {
+              "version": version,
+              "notes": notes,
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{os.environ['TAG']}/{setup}"
+          mirror = url.replace("https://github.com/", "https://gh-proxy.com/https://github.com/")
+          for name, target in (("latest.json", url), ("latest-mirror.json", mirror)):
+              body = dict(base, platforms={"windows-x86_64": {"signature": signature, "url": target}})
+              pathlib.Path(name).write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
+          print(pathlib.Path("latest.json").read_text(encoding="utf-8"))
+          PY
+
+      - name: Publish signature and manifests
+        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" work/*.sig latest.json latest-mirror.json --clobber
