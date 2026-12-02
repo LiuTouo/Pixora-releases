@@ -43,7 +43,7 @@ jobs:
           version="${TAG#v}"
           setup=$(cd work && ls *_x64-setup.exe)
           python3 - "$version" "$setup" <<'PY'
-          import datetime, json, os, pathlib, subprocess
+          import datetime, json, os, pathlib, subprocess, sys
 
           version, setup = sys.argv[1], sys.argv[2]
           signature = pathlib.Path(f"work/{setup}.sig").read_text(encoding="utf-8").strip()
